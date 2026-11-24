@@ -1,0 +1,19 @@
+{
+  "pedidoId": "PED-DEMO0001",
+  "cliente": "maria.silva@exemplo.com",
+  "itens": [
+    {
+      "produto": "Monitor 24 pol",
+      "quantidade": 1,
+      "precoUnitario": 899.0
+    },
+    {
+      "produto": "Mouse Gamer",
+      "quantidade": 2,
+      "precoUnitario": 159.9
+    }
+  ],
+  "valorTotal": 1218.8,
+  "cep": "01310-100",
+  "pagamento": "APROVADO"
+}

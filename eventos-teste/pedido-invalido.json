@@ -1,0 +1,14 @@
+{
+  "pedidoId": "PED-DEMO0002",
+  "cliente": "joao.souza@exemplo.com",
+  "itens": [
+    {
+      "produto": "Cadeira Gamer",
+      "quantidade": 1,
+      "precoUnitario": 1199.0
+    }
+  ],
+  "valorTotal": 999.0,
+  "cep": "1234",
+  "pagamento": "RECUSADO"
+}

@@ -1,0 +1,555 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  TechCommerce - Automacao de processos com AWS Lambda e Amazon EventBridge.
+  Feito para o AWS Academy Learner Lab (usa a LabRole existente; regiao us-east-1).
+
+Parameters:
+  EmailNotificacao:
+    Type: String
+    Default: ""
+    Description: E-mail que recebera as notificacoes (opcional; confirme a inscricao no e-mail recebido).
+  AgendaSimulador:
+    Type: String
+    Default: rate(5 minutes)
+    Description: Frequencia com que o simulador gera novos pedidos.
+  EstadoSimulador:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Desative depois da demonstracao para economizar creditos.
+  AgendaRelatorio:
+    Type: String
+    Default: cron(0 23 * * ? *)
+    Description: Horario do relatorio em UTC (23h UTC = 20h em Brasilia). Para a demonstracao use rate(10 minutes).
+
+Conditions:
+  TemEmail: !Not [!Equals [!Ref EmailNotificacao, ""]]
+
+Resources:
+  BarramentoPedidos:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: techcommerce-pedidos
+
+  TabelaPedidos:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: techcommerce-pedidos
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pedidoId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pedidoId
+          KeyType: HASH
+
+  BucketRelatorios:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  TopicoNotificacoes:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: techcommerce-notificacoes
+      DisplayName: TechCommerce
+
+  InscricaoEmail:
+    Type: AWS::SNS::Subscription
+    Condition: TemEmail
+    Properties:
+      TopicArn: !Ref TopicoNotificacoes
+      Protocol: email
+      Endpoint: !Ref EmailNotificacao
+
+  FuncaoSimularPedidos:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: techcommerce-simular-pedidos
+      Description: "Simula a loja: publica eventos PedidoCriado"
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          BUS_NAME: !Ref BarramentoPedidos
+      Code:
+        ZipFile: |
+          # Simula a loja da TechCommerce: a cada execucao agendada, gera de 1 a 3
+          # pedidos e publica o evento "PedidoCriado" no barramento do EventBridge.
+          import json
+          import os
+          import random
+          import uuid
+          from datetime import datetime, timezone
+
+          import boto3
+
+          eventbridge = boto3.client("events")
+
+          PRODUTOS = [
+              ("Fone Bluetooth", 199.90),
+              ("Teclado Mecanico", 349.00),
+              ("Mouse Gamer", 159.90),
+              ("Monitor 24 pol", 899.00),
+              ("Webcam HD", 229.90),
+              ("Cadeira Gamer", 1199.00),
+          ]
+          CEPS = ["01310-100", "04571-010", "05724-005", "20040-020", "1234"]  # o ultimo e invalido
+
+
+          def novo_pedido():
+              escolhidos = random.sample(PRODUTOS, random.randint(1, 3))
+              itens = [
+                  {"produto": nome, "quantidade": random.randint(1, 3), "precoUnitario": preco}
+                  for nome, preco in escolhidos
+              ]
+              total = round(sum(i["quantidade"] * i["precoUnitario"] for i in itens), 2)
+              return {
+                  "pedidoId": "PED-" + uuid.uuid4().hex[:8].upper(),
+                  "cliente": f"cliente{random.randint(1, 500)}@exemplo.com",
+                  "itens": itens,
+                  "valorTotal": total,
+                  "cep": random.choice(CEPS),
+                  "pagamento": random.choices(["APROVADO", "RECUSADO"], weights=[9, 1])[0],
+                  "criadoEm": datetime.now(timezone.utc).isoformat(),
+              }
+
+
+          def lambda_handler(event, context):
+              pedidos = [novo_pedido() for _ in range(random.randint(1, 3))]
+              resposta = eventbridge.put_events(Entries=[
+                  {
+                      "Source": "techcommerce.loja",
+                      "DetailType": "PedidoCriado",
+                      "Detail": json.dumps(p),
+                      "EventBusName": os.environ["BUS_NAME"],
+                  }
+                  for p in pedidos
+              ])
+              resumo = {
+                  "pedidosGerados": [p["pedidoId"] for p in pedidos],
+                  "falhas": resposta["FailedEntryCount"],
+              }
+              print(json.dumps(resumo))
+              return resumo
+
+  FuncaoValidarPedido:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: techcommerce-validar-pedido
+      Description: "Valida pedidos e publica PedidoValidado ou PedidoRejeitado"
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          BUS_NAME: !Ref BarramentoPedidos
+          TABLE_NAME: !Ref TabelaPedidos
+      Code:
+        ZipFile: |
+          # Disparada pelo evento "PedidoCriado". Valida o pedido, grava no DynamoDB
+          # e publica "PedidoValidado" ou "PedidoRejeitado" no barramento.
+          import json
+          import os
+          import re
+          from datetime import datetime, timezone
+          from decimal import Decimal
+
+          import boto3
+
+          eventbridge = boto3.client("events")
+          tabela = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+
+
+          def validar(pedido):
+              erros = []
+              itens = pedido.get("itens") or []
+              if not itens:
+                  erros.append("Pedido sem itens")
+              soma = round(sum(i["quantidade"] * i["precoUnitario"] for i in itens), 2)
+              total = pedido.get("valorTotal", 0)
+              if total <= 0:
+                  erros.append("Valor total invalido")
+              elif abs(soma - total) > 0.01:
+                  erros.append("Valor total diferente da soma dos itens")
+              if not re.fullmatch(r"\d{5}-?\d{3}", pedido.get("cep", "")):
+                  erros.append("CEP invalido")
+              if pedido.get("pagamento") != "APROVADO":
+                  erros.append("Pagamento nao aprovado")
+              return erros
+
+
+          def lambda_handler(event, context):
+              pedido = event["detail"]
+              agora = datetime.now(timezone.utc).isoformat()
+              pedido.setdefault("criadoEm", agora)  # pedidos enviados manualmente podem vir sem data
+              erros = validar(pedido)
+              status = "VALIDADO" if not erros else "REJEITADO"
+
+              item = json.loads(json.dumps(pedido), parse_float=Decimal)
+              item.update({
+                  "status": status,
+                  "erros": erros,
+                  "historico": [{"status": status, "em": agora}],
+              })
+              tabela.put_item(Item=item)
+
+              eventbridge.put_events(Entries=[{
+                  "Source": "techcommerce.validacao",
+                  "DetailType": "PedidoValidado" if status == "VALIDADO" else "PedidoRejeitado",
+                  "Detail": json.dumps({**pedido, "status": status, "erros": erros}),
+                  "EventBusName": os.environ["BUS_NAME"],
+              }])
+
+              resultado = {"pedidoId": pedido["pedidoId"], "status": status, "erros": erros}
+              print(json.dumps(resultado))
+              return resultado
+
+  FuncaoAtualizarStatus:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: techcommerce-atualizar-status
+      Description: "Atualiza o status da transacao para PRONTO_PARA_ENVIO"
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TabelaPedidos
+      Code:
+        ZipFile: |
+          # Disparada pelo evento "PedidoValidado". Atualiza o status da transacao
+          # para PRONTO_PARA_ENVIO e registra a mudanca no historico do pedido.
+          import json
+          import os
+          from datetime import datetime, timezone
+
+          import boto3
+
+          tabela = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+          NOVO_STATUS = "PRONTO_PARA_ENVIO"
+
+
+          def lambda_handler(event, context):
+              pedido_id = event["detail"]["pedidoId"]
+              agora = datetime.now(timezone.utc).isoformat()
+              tabela.update_item(
+                  Key={"pedidoId": pedido_id},
+                  UpdateExpression=(
+                      "SET #s = :s, atualizadoEm = :a, "
+                      "historico = list_append(if_not_exists(historico, :vazio), :h)"
+                  ),
+                  ExpressionAttributeNames={"#s": "status"},
+                  ExpressionAttributeValues={
+                      ":s": NOVO_STATUS,
+                      ":a": agora,
+                      ":h": [{"status": NOVO_STATUS, "em": agora}],
+                      ":vazio": [],
+                  },
+              )
+              resultado = {"pedidoId": pedido_id, "novoStatus": NOVO_STATUS}
+              print(json.dumps(resultado))
+              return resultado
+
+  FuncaoNotificarEquipes:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: techcommerce-notificar-equipes
+      Description: "Notifica logistica e atendimento via SNS"
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref TopicoNotificacoes
+      Code:
+        ZipFile: |
+          # Disparada por "PedidoValidado" (avisa a logistica) e "PedidoRejeitado"
+          # (avisa o atendimento). Envia a notificacao pelo Amazon SNS.
+          import json
+          import os
+
+          import boto3
+
+          sns = boto3.client("sns")
+
+
+          def lambda_handler(event, context):
+              pedido = event["detail"]
+              pid = pedido["pedidoId"]
+              if event["detail-type"] == "PedidoValidado":
+                  equipe = "LOGISTICA"
+                  assunto = f"[Logistica] Pedido {pid} pronto para envio"
+                  itens = "\n".join(
+                      f"- {i['quantidade']}x {i['produto']}" for i in pedido.get("itens", [])
+                  )
+                  mensagem = (
+                      f"Pedido {pid} validado e pronto para separacao.\n"
+                      f"Itens:\n{itens}\n"
+                      f"Valor: R$ {pedido['valorTotal']:.2f}\nCEP de entrega: {pedido['cep']}"
+                  )
+              else:
+                  equipe = "ATENDIMENTO"
+                  assunto = f"[Atendimento] Pedido {pid} rejeitado"
+                  motivos = "\n".join(f"- {e}" for e in pedido.get("erros", []))
+                  mensagem = (
+                      f"O pedido {pid} do cliente {pedido.get('cliente')} foi rejeitado.\n"
+                      f"Motivos:\n{motivos}\nEntre em contato com o cliente."
+                  )
+
+              sns.publish(
+                  TopicArn=os.environ["TOPIC_ARN"],
+                  Subject=assunto[:99],  # o SNS exige assunto ASCII com menos de 100 caracteres
+                  Message=mensagem,
+                  MessageAttributes={"equipe": {"DataType": "String", "StringValue": equipe}},
+              )
+              resultado = {"pedidoId": pid, "equipeNotificada": equipe}
+              print(json.dumps(resultado))
+              return resultado
+
+  FuncaoGerarRelatorio:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: techcommerce-gerar-relatorio
+      Description: "Gera o relatorio de vendas no S3 e envia resumo"
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole
+      Timeout: 120
+      MemorySize: 128
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TabelaPedidos
+          BUCKET_NAME: !Ref BucketRelatorios
+          TOPIC_ARN: !Ref TopicoNotificacoes
+      Code:
+        ZipFile: |
+          # Disparada por agendamento do EventBridge. Gera o relatorio de vendas das
+          # ultimas 24 horas, salva CSV e JSON no S3 e envia um resumo pelo SNS.
+          import csv
+          import io
+          import json
+          import os
+          from collections import Counter
+          from datetime import datetime, timedelta, timezone
+
+          import boto3
+
+          tabela = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+          s3 = boto3.client("s3")
+          sns = boto3.client("sns")
+          BRASILIA = timezone(timedelta(hours=-3))
+          APROVADOS = {"VALIDADO", "PRONTO_PARA_ENVIO"}
+
+
+          def ler_pedidos(desde):
+              pedidos, args = [], {}
+              while True:
+                  pagina = tabela.scan(**args)
+                  pedidos += [p for p in pagina["Items"] if p.get("criadoEm", "") >= desde]
+                  if "LastEvaluatedKey" not in pagina:
+                      return pedidos
+                  args["ExclusiveStartKey"] = pagina["LastEvaluatedKey"]
+
+
+          def lambda_handler(event, context):
+              agora = datetime.now(timezone.utc)
+              pedidos = ler_pedidos((agora - timedelta(hours=24)).isoformat())
+              aprovados = [p for p in pedidos if p.get("status") in APROVADOS]
+              faturamento = round(sum(float(p["valorTotal"]) for p in aprovados), 2)
+              produtos = Counter()
+              for p in aprovados:
+                  for i in p.get("itens", []):
+                      produtos[i["produto"]] += int(i["quantidade"])
+              motivos = Counter(e for p in pedidos for e in p.get("erros", []))
+              resumo = {
+                  "geradoEm": agora.astimezone(BRASILIA).strftime("%d/%m/%Y %H:%M"),
+                  "totalPedidos": len(pedidos),
+                  "aprovados": len(aprovados),
+                  "rejeitados": len(pedidos) - len(aprovados),
+                  "faturamento": faturamento,
+                  "ticketMedio": round(faturamento / len(aprovados), 2) if aprovados else 0,
+                  "maisVendidos": produtos.most_common(3),
+                  "motivosRejeicao": dict(motivos),
+              }
+
+              arquivo = io.StringIO()
+              escritor = csv.writer(arquivo, delimiter=";")
+              escritor.writerow(["pedidoId", "criadoEm", "status", "valorTotal", "cep"])
+              for p in sorted(pedidos, key=lambda x: x["criadoEm"]):
+                  escritor.writerow([p["pedidoId"], p["criadoEm"], p.get("status"),
+                                     str(p["valorTotal"]).replace(".", ","), p.get("cep")])
+              prefixo = "relatorios/" + agora.astimezone(BRASILIA).strftime("%Y-%m-%d/vendas-%H%M")
+              bucket = os.environ["BUCKET_NAME"]
+              s3.put_object(Bucket=bucket, Key=prefixo + ".csv", Body=arquivo.getvalue().encode("utf-8"))
+              s3.put_object(Bucket=bucket, Key=prefixo + ".json",
+                            Body=json.dumps(resumo, ensure_ascii=False, indent=2).encode("utf-8"))
+
+              sns.publish(
+                  TopicArn=os.environ["TOPIC_ARN"],
+                  Subject="[Gestao] Relatorio de vendas das ultimas 24h",
+                  Message=(
+                      f"Relatorio gerado em {resumo['geradoEm']}\n"
+                      f"Pedidos: {resumo['totalPedidos']} (aprovados: {resumo['aprovados']}, "
+                      f"rejeitados: {resumo['rejeitados']})\n"
+                      f"Faturamento: R$ {faturamento:.2f}\nTicket medio: R$ {resumo['ticketMedio']:.2f}\n"
+                      f"Arquivos: s3://{bucket}/{prefixo}.csv e .json"
+                  ),
+                  MessageAttributes={"equipe": {"DataType": "String", "StringValue": "GESTAO"}},
+              )
+              print(json.dumps(resumo, ensure_ascii=False))
+              return resumo
+
+  RegraSimuladorAgendado:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: "Agendamento: simula novos pedidos da loja"
+      State: !Ref EstadoSimulador
+      ScheduleExpression: !Ref AgendaSimulador
+      Targets:
+        - Id: FuncaoSimularPedidos
+          Arn: !GetAtt FuncaoSimularPedidos.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 3
+            MaximumEventAgeInSeconds: 3600
+
+  PermissaoRegraSimuladorAgendadoFuncaoSimularPedidos:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FuncaoSimularPedidos
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RegraSimuladorAgendado.Arn
+
+  RegraRelatorioAgendado:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: "Agendamento: relatorio de vendas"
+      State: ENABLED
+      ScheduleExpression: !Ref AgendaRelatorio
+      Targets:
+        - Id: FuncaoGerarRelatorio
+          Arn: !GetAtt FuncaoGerarRelatorio.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 3
+            MaximumEventAgeInSeconds: 3600
+
+  PermissaoRegraRelatorioAgendadoFuncaoGerarRelatorio:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FuncaoGerarRelatorio
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RegraRelatorioAgendado.Arn
+
+  RegraPedidoCriado:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: "Evento PedidoCriado dispara a validacao"
+      State: ENABLED
+      EventBusName: !Ref BarramentoPedidos
+      EventPattern:
+        source: [techcommerce.loja]
+        detail-type: [PedidoCriado]
+      Targets:
+        - Id: FuncaoValidarPedido
+          Arn: !GetAtt FuncaoValidarPedido.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 3
+            MaximumEventAgeInSeconds: 3600
+
+  PermissaoRegraPedidoCriadoFuncaoValidarPedido:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FuncaoValidarPedido
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RegraPedidoCriado.Arn
+
+  RegraPedidoValidado:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: "Evento PedidoValidado dispara status e logistica"
+      State: ENABLED
+      EventBusName: !Ref BarramentoPedidos
+      EventPattern:
+        source: [techcommerce.validacao]
+        detail-type: [PedidoValidado]
+      Targets:
+        - Id: FuncaoAtualizarStatus
+          Arn: !GetAtt FuncaoAtualizarStatus.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 3
+            MaximumEventAgeInSeconds: 3600
+        - Id: FuncaoNotificarEquipes
+          Arn: !GetAtt FuncaoNotificarEquipes.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 3
+            MaximumEventAgeInSeconds: 3600
+
+  PermissaoRegraPedidoValidadoFuncaoAtualizarStatus:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FuncaoAtualizarStatus
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RegraPedidoValidado.Arn
+
+  PermissaoRegraPedidoValidadoFuncaoNotificarEquipes:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FuncaoNotificarEquipes
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RegraPedidoValidado.Arn
+
+  RegraPedidoRejeitado:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: "Evento PedidoRejeitado dispara aviso ao atendimento"
+      State: ENABLED
+      EventBusName: !Ref BarramentoPedidos
+      EventPattern:
+        source: [techcommerce.validacao]
+        detail-type: [PedidoRejeitado]
+      Targets:
+        - Id: FuncaoNotificarEquipes
+          Arn: !GetAtt FuncaoNotificarEquipes.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 3
+            MaximumEventAgeInSeconds: 3600
+
+  PermissaoRegraPedidoRejeitadoFuncaoNotificarEquipes:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FuncaoNotificarEquipes
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RegraPedidoRejeitado.Arn
+
+Outputs:
+  Barramento:
+    Description: Barramento de eventos da aplicacao
+    Value: !Ref BarramentoPedidos
+  Tabela:
+    Description: Tabela DynamoDB com os pedidos
+    Value: !Ref TabelaPedidos
+  BucketDeRelatorios:
+    Description: Bucket S3 onde ficam os relatorios
+    Value: !Ref BucketRelatorios
+  TopicoSNS:
+    Description: Topico SNS das notificacoes
+    Value: !Ref TopicoNotificacoes
